@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tuner</title>
+<style>
+  :root { --bg:#0e1013; --fg:#f2f4f7; --dim:#7b8491; --ok:#3ddc84; --warn:#ffb020; --bad:#ff5c5c; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:center;
+    padding:24px 16px; gap:20px; user-select:none; }
+  #note { font-size:min(38vw,220px); font-weight:700; line-height:1; letter-spacing:-0.03em; transition:color .1s; }
+  #note small { font-size:.35em; vertical-align:top; margin-left:.05em; color:var(--dim); font-weight:600; }
+  #cents { font-size:min(12vw,56px); font-weight:600; font-variant-numeric:tabular-nums; min-height:1.2em; }
+  #freq { color:var(--dim); font-size:18px; font-variant-numeric:tabular-nums; min-height:1.4em; }
+  .meter { position:relative; width:min(92vw,520px); height:56px; }
+  .meter .track { position:absolute; left:0; right:0; top:26px; height:4px; background:#262b33; border-radius:2px; }
+  .meter .tick { position:absolute; top:16px; width:2px; height:24px; background:#3a414c; transform:translateX(-1px); }
+  .meter .tick.c { background:var(--ok); height:36px; top:10px; }
+  .meter .needle { position:absolute; top:4px; width:4px; height:48px; border-radius:2px; background:var(--dim);
+    transform:translateX(-2px); left:50%; transition:left .08s linear, background .1s; }
+  .labels { display:flex; justify-content:space-between; width:min(92vw,520px); color:var(--dim); font-size:13px; margin-top:-8px; }
+  .strings { display:flex; gap:8px; }
+  .strings div { padding:8px 12px; border-radius:10px; background:#1a1e24; color:var(--dim); font-weight:600; min-width:44px; text-align:center; }
+  .strings div.on { background:#2a313b; color:var(--fg); }
+  button { font:inherit; font-weight:600; font-size:18px; padding:14px 28px; border-radius:14px; border:0; background:var(--ok); color:#06210f; }
+  #msg { color:var(--dim); font-size:14px; text-align:center; max-width:420px; min-height:1.3em; }
+  .ref { color:var(--dim); font-size:14px; display:flex; align-items:center; gap:8px; }
+  .ref input { width:64px; background:#1a1e24; border:1px solid #2a313b; color:var(--fg); border-radius:8px; padding:6px 8px; font:inherit; text-align:center; }
+</style>
+</head>
+<body>
+  <div id="note">–</div>
+  <div id="cents">&nbsp;</div>
+  <div class="meter">
+    <div class="track"></div>
+    <div id="ticks"></div>
+    <div class="needle" id="needle"></div>
+  </div>
+  <div class="labels"><span>♭ −50</span><span>0</span><span>+50 ♯</span></div>
+  <div id="freq">&nbsp;</div>
+  <div class="strings" id="strings"></div>
+  <button id="start">Start</button>
+  <div id="msg">Tap Start and allow microphone access.</div>
+  <label class="ref">A4 = <input id="a4" type="number" value="440" min="415" max="466" step="1"> Hz</label>
+
+<script>
+const NAMES = ["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"];
+const GUITAR = [["E",82.41],["A",110.0],["D",146.83],["G",196.0],["B",246.94],["E",329.63]];
+const $ = id => document.getElementById(id);
+let a4 = 440;
+$("a4").addEventListener("change", e => { const v = parseFloat(e.target.value); if (v > 400 && v < 480) a4 = v; });
+
+// meter ticks
+for (let c = -50; c <= 50; c += 10) {
+  const t = document.createElement("div");
+  t.className = "tick" + (c === 0 ? " c" : "");
+  t.style.left = (50 + c) + "%";
+  $("ticks").appendChild(t);
+}
+// guitar string hints
+GUITAR.forEach(([n]) => { const d = document.createElement("div"); d.textContent = n; $("strings").appendChild(d); });
+const strEls = [...$("strings").children];
+
+let ctx, analyser, buf, running = false, lastSeen = 0, smoothMidi = null;
+
+// McLeod-style NSDF pitch detection
+function detectPitch(x, sr) {
+  const W = 2048, maxTau = Math.min(Math.floor(sr / 60), x.length - W - 1), minTau = Math.floor(sr / 1200);
+  let rms = 0;
+  for (let i = 0; i < W; i++) rms += x[i] * x[i];
+  if (Math.sqrt(rms / W) < 0.008) return null;
+
+  const nsdf = new Float32Array(maxTau + 1);
+  for (let tau = 0; tau <= maxTau; tau++) {
+    let acf = 0, m = 0;
+    for (let j = 0; j < W; j++) { const a = x[j], b = x[j + tau]; acf += a * b; m += a * a + b * b; }
+    nsdf[tau] = m > 0 ? 2 * acf / m : 0;
+  }
+  // skip initial lobe
+  let t = 1;
+  while (t < maxTau && nsdf[t] > 0) t++;
+  while (t < maxTau && nsdf[t] <= 0) t++;
+  // collect peaks (max in each positive lobe)
+  const peaks = [];
+  let best = -1, bestV = 0;
+  for (; t < maxTau; t++) {
+    if (nsdf[t] > 0) {
+      if (nsdf[t] > bestV) { bestV = nsdf[t]; best = t; }
+    } else if (best > 0) { peaks.push(best); best = -1; bestV = 0; }
+  }
+  if (best > 0) peaks.push(best);
+  const valid = peaks.filter(p => p >= minTau);
+  if (!valid.length) return null;
+  const maxPeak = Math.max(...valid.map(p => nsdf[p]));
+  if (maxPeak < 0.8) return null;
+  const pick = valid.find(p => nsdf[p] >= 0.93 * maxPeak);
+  // parabolic interpolation
+  const a = nsdf[pick - 1], b = nsdf[pick], c = nsdf[pick + 1];
+  const shift = (a - c) / (2 * (a - 2 * b + c) || 1);
+  return sr / (pick + shift);
+}
+
+function render(freq) {
+  const now = performance.now();
+  if (freq) {
+    lastSeen = now;
+    const midi = 69 + 12 * Math.log2(freq / a4);
+    if (smoothMidi === null || Math.abs(midi - smoothMidi) > 0.6) smoothMidi = midi;
+    else smoothMidi = smoothMidi * 0.6 + midi * 0.4;
+    const n = Math.round(smoothMidi);
+    const cents = Math.round((smoothMidi - n) * 100);
+    const name = NAMES[((n % 12) + 12) % 12];
+    const oct = Math.floor(n / 12) - 1;
+    $("note").innerHTML = name + "<small>" + oct + "</small>";
+    $("cents").textContent = (cents > 0 ? "+" : "") + cents + "¢";
+    $("freq").textContent = freq.toFixed(1) + " Hz";
+    const ok = Math.abs(cents) <= 5, near = Math.abs(cents) <= 15;
+    const col = ok ? "var(--ok)" : near ? "var(--warn)" : "var(--bad)";
+    $("note").style.color = col; $("cents").style.color = col;
+    $("needle").style.background = col;
+    $("needle").style.left = (50 + Math.max(-50, Math.min(50, cents))) + "%";
+    // nearest guitar string
+    let bi = 0, bd = 1e9;
+    GUITAR.forEach(([_, f], i) => { const d = Math.abs(1200 * Math.log2(freq / f)); if (d < bd) { bd = d; bi = i; } });
+    strEls.forEach((el, i) => el.classList.toggle("on", i === bi && bd < 300));
+  } else if (now - lastSeen > 700) {
+    smoothMidi = null;
+    $("note").textContent = "–"; $("note").style.color = "var(--fg)";
+    $("cents").innerHTML = "&nbsp;"; $("freq").innerHTML = "&nbsp;";
+    $("needle").style.left = "50%"; $("needle").style.background = "var(--dim)";
+    strEls.forEach(el => el.classList.remove("on"));
+  }
+}
+
+let frame = 0;
+function loop() {
+  if (!running) return;
+  if ((frame++ & 1) === 0) {
+    analyser.getFloatTimeDomainData(buf);
+    render(detectPitch(buf, ctx.sampleRate));
+  }
+  requestAnimationFrame(loop);
+}
+
+$("start").addEventListener("click", async () => {
+  if (running) {
+    running = false; ctx.close(); $("start").textContent = "Start"; $("msg").textContent = "Stopped."; return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 8192;
+    buf = new Float32Array(analyser.fftSize);
+    src.connect(analyser);
+    running = true; lastSeen = 0;
+    $("start").textContent = "Stop";
+    $("msg").textContent = "Listening — play a string.";
+    loop();
+  } catch (e) {
+    $("msg").textContent = "Couldn't access the microphone (" + (e.name || e) + "). Allow mic access for this page and try again.";
+  }
+});
+</script>
+</body>
+</html>
